@@ -1,0 +1,4 @@
+-r gateway/requirements.txt
+pytest
+ruff
+pip-audit
