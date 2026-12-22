@@ -1,0 +1,147 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Billing gateway on one EC2 server, deployed from GitHub Actions
+
+Parameters:
+  GitHubRepository:
+    Type: String
+    Default: Aichyy03/billing-gateway
+    AllowedPattern: "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+  UbuntuImage:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+
+Resources:
+  # ---- Server ----
+  Firewall:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTP and HTTPS only. There is no SSH port.
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS }
+
+  Address:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+
+  AddressAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt Address.AllocationId
+      InstanceId: !Ref Server
+
+  # Lets AWS Systems Manager run commands on the server in place of SSH.
+  ServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  ServerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref ServerRole]
+
+  Server:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref UbuntuImage
+      IamInstanceProfile: !Ref ServerProfile
+      SecurityGroupIds: [!GetAtt Firewall.GroupId]
+      # Standard mode cannot add extra CPU charges.
+      CreditSpecification: { CPUCredits: standard }
+      MetadataOptions: { HttpTokens: required, HttpPutResponseHopLimit: 1 }
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: { VolumeSize: 16, VolumeType: gp3, Encrypted: true }
+      Tags:
+        - { Key: Name, Value: billing-gateway }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+
+          # Wait until the fixed address is attached. Switching addresses in
+          # the middle of a download would break it.
+          for _ in $(seq 60); do
+            token=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+            ip=$(curl -s -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/public-ipv4)
+            [ "$ip" = "${Address}" ] && break
+            sleep 5
+          done
+
+          # Building images needs more than the 1 GB of memory.
+          fallocate -l 2G /swapfile
+          chmod 600 /swapfile
+          mkswap /swapfile
+          swapon /swapfile
+          echo "/swapfile none swap sw 0 0" >> /etc/fstab
+
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y docker.io docker-compose-v2 docker-buildx git
+
+          git clone https://github.com/${GitHubRepository}.git /opt/billing-gateway
+          cd /opt/billing-gateway
+          umask 077
+          echo "SITE_ADDRESS=${Address}.sslip.io" > .env
+          echo "API_KEYS=demo:$(openssl rand -hex 24)" >> .env
+          umask 022
+          bash deploy/deploy.sh "$(git rev-parse HEAD)"
+
+  # ---- Deployment from GitHub Actions ----
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Federated: !Ref GitHubProvider }
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # Only the main branch of this repository can deploy.
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepository}:ref:refs/heads/main
+      Policies:
+        - PolicyName: run-deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Server}
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript
+              - Effect: Allow
+                Action: ssm:GetCommandInvocation
+                Resource: "*"
+
+Outputs:
+  AWSROLEARN:
+    Description: Value for the GitHub variable AWS_ROLE_ARN
+    Value: !GetAtt DeployRole.Arn
+  AWSREGION:
+    Description: Value for the GitHub variable AWS_REGION
+    Value: !Ref AWS::Region
+  AWSINSTANCEID:
+    Description: Value for the GitHub variable AWS_INSTANCE_ID
+    Value: !Ref Server
+  APPURL:
+    Description: Value for the GitHub variable APP_URL
+    Value: !Sub https://${Address}.sslip.io
