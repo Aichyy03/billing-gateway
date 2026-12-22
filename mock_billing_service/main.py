@@ -1,6 +1,7 @@
+import random
+
 from fastapi import FastAPI, Request, status
 from pydantic import BaseModel
-import random
 
 app = FastAPI(title="Mock Turkcell Superonline Billing Service")
 
