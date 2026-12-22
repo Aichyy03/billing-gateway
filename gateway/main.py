@@ -1,103 +1,134 @@
-from fastapi import FastAPI, Request, Response, HTTPException, status
+import logging
+import os
+from contextlib import asynccontextmanager
+
 import httpx
 import redis.asyncio as aioredis
+from fastapi import FastAPI, HTTPException, Request, Response, status
 
-app = FastAPI(title="Billing & Subscription API Gateway")
+logger = logging.getLogger("uvicorn.error")
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://redis-server:6379")
+RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MINUTE", "5"))
+IDEMPOTENCY_TTL = int(os.getenv("IDEMPOTENCY_TTL_SECONDS", "86400"))
 
 ROUTING_TABLE = {
-    "billing": "http://mock_billing_service:8000"
+    "billing": os.getenv("BILLING_URL", "http://mock_billing_service:8000"),
 }
 
-async_client = httpx.AsyncClient()
+# These headers describe one connection, or a body httpx has already decoded,
+# so they must not be copied to the other side.
+SKIPPED_HEADERS = {
+    "host",
+    "connection",
+    "content-length",
+    "content-encoding",
+    "transfer-encoding",
+}
+
+async_client = None
 redis_client = None
 
-@app.on_event("startup")
-async def startup_event():
-    global redis_client
-    redis_client = aioredis.from_url("redis://redis-server:6379", decode_responses=True)
 
-@app.on_event("shutdown")
-async def shutdown_event():
-    await async_client.close()
-    await redis_client.close()
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global async_client, redis_client
+    async_client = httpx.AsyncClient(timeout=10.0)
+    redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
+    yield
+    await async_client.aclose()
+    await redis_client.aclose()
 
-# ---- LAYER 1: RATE LIMITER (HIZ SINIRLAMA) ----
+
+app = FastAPI(title="Billing & Subscription API Gateway", lifespan=lifespan)
+
+
+def copy_headers(headers) -> dict:
+    return {k: v for k, v in headers.items() if k.lower() not in SKIPPED_HEADERS}
+
+
+# ---- LAYER 1: RATE LIMITER ----
 async def is_rate_limited(client_ip: str) -> bool:
-    """
-    IP başına dakikada maksimum 5 isteğe izin verir.
-    """
-    redis_key = f"rate_limit:{client_ip}"
-    
-    # IP'ye ait sayacı 1 artırıyoruz (Anahtar yoksa otomatik oluşturur)
-    current_requests = await redis_client.incr(redis_key)
-    
-    # Eğer bu IP'nin ilk isteğiyse, anahtara 60 saniyelik ömür (TTL) biçiyoruz
-    if current_requests == 1:
-        await redis_client.expire(redis_key, 60)
-        
-    # Belirlenen limiti (5 istek) aştıysa True döner
-    if current_requests > 5:
-        return True
-    return False
+    """Allow RATE_LIMIT requests per IP in a 60 second window."""
+    key = f"rate_limit:{client_ip}"
+    # Both commands run as one transaction. If they ran separately and the
+    # gateway crashed in between, the counter would never expire and the
+    # client would stay blocked forever.
+    async with redis_client.pipeline(transaction=True) as pipe:
+        pipe.set(key, 0, ex=60, nx=True)
+        pipe.incr(key)
+        _, count = await pipe.execute()
+    return count > RATE_LIMIT
 
-# ---- LAYER 2: IDEMPOTENCY CHECK (ÇİFT İSTEK ENGELLEME) ----
-async def check_idempotency(request: Request):
-    if request.method in ["POST", "PUT", "PATCH"]:
-        idempotency_key = request.headers.get("X-Idempotency-Key")
-        if not idempotency_key:
-            return
-        
-        is_unique = await redis_client.set(
-            name=f"idempotency:{idempotency_key}", 
-            value="PROCESSING", 
-            ex=10, 
-            nx=True
+
+# ---- LAYER 2: IDEMPOTENCY ----
+async def acquire_idempotency_lock(request: Request) -> str | None:
+    """Reserve the idempotency key. Return its Redis key, or None if unused."""
+    if request.method not in ("POST", "PUT", "PATCH"):
+        return None
+    idempotency_key = request.headers.get("X-Idempotency-Key")
+    if not idempotency_key:
+        return None
+
+    redis_key = f"idempotency:{idempotency_key}"
+    if not await redis_client.set(redis_key, "1", ex=IDEMPOTENCY_TTL, nx=True):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Duplicate request detected for this idempotency key.",
         )
-        if not is_unique:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Duplicate request detected. This billing transaction is already being processed."
-            )
+    return redis_key
+
+
+@app.get("/healthz")
+async def healthz():
+    await redis_client.ping()
+    return {"status": "ok"}
+
 
 # ---- CORE ROUTER ----
-@app.api_route("/{service_name}/{rest_of_path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+@app.api_route(
+    "/{service_name}/{rest_of_path:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+)
 async def route_request(service_name: str, rest_of_path: str, request: Request):
     if service_name not in ROUTING_TABLE:
         raise HTTPException(status_code=404, detail="Service not found on API Gateway")
-    
-    # 1. KORUMA KATMANI: Rate Limiting (Tüm istek metotları için geçerli)
-    client_ip = request.client.host
-    if await is_rate_limited(client_ip):
+
+    if await is_rate_limited(request.client.host):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many requests. You can only make 5 requests per minute."
+            detail=f"Too many requests. The limit is {RATE_LIMIT} per minute.",
         )
-    
-    # 2. KORUMA KATMANI: Idempotency (Sadece POST/PUT/PATCH için geçerli)
-    await check_idempotency(request)
-    
-    # 3. ADIM: İsteği Yönlendir
-    target_base_url = ROUTING_TABLE[service_name]
-    target_url = f"{target_base_url}/{rest_of_path}"
-    
-    query_params = request.query_params
-    headers = dict(request.headers)
-    body = await request.body()
-    headers.pop("host", None)
-    
+
+    lock_key = await acquire_idempotency_lock(request)
+
     try:
         response = await async_client.request(
             method=request.method,
-            url=target_url,
-            headers=headers,
-            params=query_params,
-            content=body,
-            timeout=10.0
+            url=f"{ROUTING_TABLE[service_name]}/{rest_of_path}",
+            headers=copy_headers(request.headers),
+            params=request.query_params,
+            content=await request.body(),
         )
-        return Response(
-            content=response.content,
-            status_code=response.status_code,
-            headers=dict(response.headers)
-        )
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        # The request never reached the service, so a retry is safe.
+        if lock_key:
+            await redis_client.delete(lock_key)
+        logger.error("Cannot connect to %s: %s", service_name, exc)
+        raise HTTPException(status_code=502, detail="Target service unreachable")
     except httpx.RequestError as exc:
-        raise HTTPException(status_code=502, detail=f"Target service unreachable: {exc}")
+        # The service may have processed the payment before the failure.
+        # The lock stays, because a retry could charge the customer twice.
+        logger.error("Request to %s failed: %s", service_name, exc)
+        raise HTTPException(status_code=502, detail="Target service failed")
+
+    # A 4xx means the service rejected the request, so the client can fix it
+    # and send it again with the same key.
+    if lock_key and 400 <= response.status_code < 500:
+        await redis_client.delete(lock_key)
+
+    return Response(
+        content=response.content,
+        status_code=response.status_code,
+        headers=copy_headers(response.headers),
+    )
