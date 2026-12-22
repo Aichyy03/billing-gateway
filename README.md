@@ -1,5 +1,7 @@
 # Billing & Subscription API Gateway with Redis
 
+**Live:** https://13.51.67.138.sslip.io/healthz
+
 This project is a high-performance, asynchronous API Gateway simulation designed to handle high-throughput routing to billing microservices. It focuses on resolving critical enterprise backend challenges such as **Idempotency (preventing duplicate transactions)** and **Rate Limiting (DoS/Traffic protection)** using Redis.
 
 ## Key Features
