@@ -16,6 +16,9 @@ services:
 
   api_gateway:
     build: ./gateway
+    environment:
+      # A demo key for local use. Production sets its own keys.
+      API_KEYS: ${API_KEYS:-demo:local-demo-key}
     ports:
       - "8000:8000"
     depends_on:

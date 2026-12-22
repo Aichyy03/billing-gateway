@@ -1,3 +1,6 @@
+import hashlib
+import hmac
+import json
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -12,18 +15,36 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://redis-server:6379")
 RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MINUTE", "5"))
 IDEMPOTENCY_TTL = int(os.getenv("IDEMPOTENCY_TTL_SECONDS", "86400"))
 
+
+def parse_api_keys(raw: str) -> dict[str, bytes]:
+    """Read "client:key,client:key" and keep only a hash of each key."""
+    keys = {}
+    for pair in filter(None, (part.strip() for part in raw.split(","))):
+        client, _, key = pair.partition(":")
+        if not client or not key:
+            raise RuntimeError("API_KEYS must look like client:key,client:key")
+        keys[client] = hashlib.sha256(key.encode()).digest()
+    if not keys:
+        raise RuntimeError("API_KEYS is empty. The gateway needs at least one key.")
+    return keys
+
+
+API_KEYS = parse_api_keys(os.getenv("API_KEYS", ""))
+
 ROUTING_TABLE = {
     "billing": os.getenv("BILLING_URL", "http://mock_billing_service:8000"),
 }
 
 # These headers describe one connection, or a body httpx has already decoded,
-# so they must not be copied to the other side.
+# so they must not be copied to the other side. The API key is a secret between
+# the client and the gateway, so the service never sees it.
 SKIPPED_HEADERS = {
     "host",
     "connection",
     "content-length",
     "content-encoding",
     "transfer-encoding",
+    "x-api-key",
 }
 
 async_client = None
@@ -40,7 +61,13 @@ async def lifespan(_: FastAPI):
     await redis_client.aclose()
 
 
-app = FastAPI(title="Billing & Subscription API Gateway", lifespan=lifespan)
+app = FastAPI(
+    title="Billing & Subscription API Gateway",
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 
 def copy_headers(headers) -> dict:
@@ -61,8 +88,20 @@ async def is_rate_limited(client_ip: str) -> bool:
     return count > RATE_LIMIT
 
 
-# ---- LAYER 2: IDEMPOTENCY ----
-async def acquire_idempotency_lock(request: Request) -> str | None:
+# ---- LAYER 2: AUTHENTICATION ----
+def authenticate(request: Request) -> str:
+    """Return the client name that owns the X-API-Key header."""
+    given = hashlib.sha256(request.headers.get("X-API-Key", "").encode()).digest()
+    for client, expected in API_KEYS.items():
+        if hmac.compare_digest(given, expected):
+            return client
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing API key"
+    )
+
+
+# ---- LAYER 3: IDEMPOTENCY ----
+async def acquire_idempotency_lock(request: Request, client: str) -> str | None:
     """Reserve the idempotency key. Return its Redis key, or None if unused."""
     if request.method not in ("POST", "PUT", "PATCH"):
         return None
@@ -70,13 +109,31 @@ async def acquire_idempotency_lock(request: Request) -> str | None:
     if not idempotency_key:
         return None
 
-    redis_key = f"idempotency:{idempotency_key}"
+    # The client name is part of the key, so clients cannot block each other.
+    redis_key = f"idempotency:{client}:{idempotency_key}"
     if not await redis_client.set(redis_key, "1", ex=IDEMPOTENCY_TTL, nx=True):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Duplicate request detected for this idempotency key.",
         )
     return redis_key
+
+
+# ---- AUDIT LOG ----
+@app.middleware("http")
+async def audit_log(request: Request, call_next):
+    """Write one JSON line per request: who did what, and the result."""
+    response = await call_next(request)
+    if request.url.path != "/healthz":
+        entry = {
+            "client": getattr(request.state, "client", None),
+            "ip": request.client.host,
+            "method": request.method,
+            "path": request.url.path,
+            "status": response.status_code,
+        }
+        logger.info("audit %s", json.dumps(entry))
+    return response
 
 
 @app.get("/healthz")
@@ -100,7 +157,10 @@ async def route_request(service_name: str, rest_of_path: str, request: Request):
             detail=f"Too many requests. The limit is {RATE_LIMIT} per minute.",
         )
 
-    lock_key = await acquire_idempotency_lock(request)
+    client = authenticate(request)
+    request.state.client = client
+
+    lock_key = await acquire_idempotency_lock(request, client)
 
     try:
         response = await async_client.request(
