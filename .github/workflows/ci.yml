@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -16,8 +17,8 @@ jobs:
         ports:
           - 6379:6379
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -31,13 +32,21 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: docker compose up --build --detach
-      - name: Send one invoice through the running stack
+      - name: Send the same invoice twice through the running stack
         run: |
           curl --fail --retry 10 --retry-delay 2 --retry-all-errors http://localhost:8000/healthz
-          curl --fail -X POST http://localhost:8000/billing/invoice/create \
-            -H "Content-Type: application/json" -H "X-Idempotency-Key: ci-1" \
-            -d '{"subscription_id": 1, "amount": 10, "billing_period": "2026-12"}'
+          invoice() {
+            curl --silent --output /dev/null --write-out "%{http_code}" \
+              -X POST http://localhost:8000/billing/invoice/create \
+              -H "Content-Type: application/json" -H "X-Idempotency-Key: ci-1" \
+              -d '{"subscription_id": 1, "amount": 10, "billing_period": "2026-12"}'
+          }
+          first=$(invoice)
+          second=$(invoice)
+          echo "first request: $first, second request: $second"
+          if [ "$first" != "201" ]; then echo "::error::First request returned $first, expected 201"; exit 1; fi
+          if [ "$second" != "409" ]; then echo "::error::Second request returned $second, expected 409"; exit 1; fi
       - if: failure()
         run: docker compose logs

@@ -3,7 +3,7 @@ import random
 from fastapi import FastAPI, Request, status
 from pydantic import BaseModel
 
-app = FastAPI(title="Mock Turkcell Superonline Billing Service")
+app = FastAPI(title="Mock Billing Service")
 
 # İstek gövdesini (Request Body) doğrulamak için Pydantic modeli
 class InvoiceRequest(BaseModel) :
@@ -13,7 +13,7 @@ class InvoiceRequest(BaseModel) :
 
 @app.get("/")
 async def root():
-    return {"status": "online", "service": "Superonline Billing Service"}
+    return {"status": "online", "service": "Mock Billing Service"}
 
 @app.post("/invoice/create", status_code=status.HTTP_201_CREATED)
 async def create_invoice(invoice_data: InvoiceRequest, request: Request):
