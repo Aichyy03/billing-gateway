@@ -1,14 +1,14 @@
 import random
 
 from fastapi import FastAPI, Request, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 app = FastAPI(title="Mock Billing Service")
 
 # İstek gövdesini (Request Body) doğrulamak için Pydantic modeli
 class InvoiceRequest(BaseModel) :
-    subscription_id: int
-    amount: float
+    subscription_id: int = Field(gt=0)
+    amount: float = Field(gt=0)
     billing_period: str
 
 @app.get("/")

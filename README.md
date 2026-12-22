@@ -5,9 +5,10 @@ This project is a high-performance, asynchronous API Gateway simulation designed
 ## Key Features
 
 - **Asynchronous Routing:** Leverages FastAPI and HTTPX to achieve non-blocking, asynchronous request forwarding to upstream microservices.
-- **Idempotency Lock:** Reserves each `X-Idempotency-Key` with Redis `SET NX` for 24 hours. The lock is released if the billing service was never reached or rejected the request, and kept if the payment may have gone through.
+- **Authentication:** Each client sends its own `X-API-Key`. The gateway stores only key hashes in memory and never forwards the key.
+- **Idempotency Lock:** Reserves each client's `X-Idempotency-Key` with Redis `SET NX` for 24 hours. The lock is released if the billing service was never reached or rejected the request, and kept if the payment may have gone through.
 - **Rate Limiting:** Allows 5 requests per minute per IP, counted atomically in Redis.
-- **CI:** GitHub Actions runs linting, tests against a real Redis, a dependency audit, and a smoke test of the full Docker Compose stack on every push.
+- **CI:** GitHub Actions runs linting, tests against a real Redis, a dependency audit, and a smoke test of the full Docker Compose stack on every pull request.
 
 ## Tech Stack
 
@@ -25,6 +26,7 @@ The gateway acts as a secure reverse proxy and single entry point. Incoming HTTP
 docker compose up --build
 curl -X POST http://localhost:8000/billing/invoice/create \
   -H "Content-Type: application/json" -H "X-Idempotency-Key: order-1" \
+  -H "X-API-Key: local-demo-key" \
   -d '{"subscription_id": 1, "amount": 10, "billing_period": "2026-12"}'
 ```
 
@@ -37,3 +39,13 @@ docker run -d -p 6379:6379 redis:7-alpine
 pip install -r requirements-dev.txt
 pytest
 ```
+
+## Deploy to AWS
+
+`deploy/aws.yml` is a CloudFormation template that creates one EC2 server, its firewall, a fixed address, and a role that GitHub Actions can use.
+
+1. Create a CloudFormation stack from `deploy/aws.yml`.
+2. Copy the stack outputs to the GitHub repository variables `AWS_ROLE_ARN`, `AWS_REGION`, `AWS_INSTANCE_ID` and `APP_URL`.
+3. Push to `main`. GitHub Actions tests the commit, deploys it through AWS Systems Manager, and checks the public address. If the new version is unhealthy, the server goes back to the previous one.
+
+GitHub signs in to AWS with short-lived OIDC tokens, so no AWS key is stored. The server has no SSH port. Caddy provides HTTPS.
