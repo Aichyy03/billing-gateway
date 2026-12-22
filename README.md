@@ -34,6 +34,23 @@ curl -X POST http://localhost:8000/billing/invoice/create \
 
 Send the same request again to see it blocked with `409`.
 
+## Live demo output
+
+The same invoice request sent six times to the AWS deployment, with one
+idempotency key:
+
+```text
+{"success":true,"message":"Invoice generated successfully.","transaction_id":"TXN-868078",...}  -> 201
+{"detail":"Duplicate request detected for this idempotency key."}  -> 409
+{"detail":"Duplicate request detected for this idempotency key."}  -> 409
+{"detail":"Duplicate request detected for this idempotency key."}  -> 409
+{"detail":"Duplicate request detected for this idempotency key."}  -> 409
+{"detail":"Too many requests. The limit is 5 per minute."}  -> 429
+```
+
+The first request creates the invoice, the repeats are blocked, and the sixth
+hits the rate limit.
+
 ## Test
 
 ```bash
