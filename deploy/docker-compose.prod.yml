@@ -1,0 +1,45 @@
+# Production settings, used together with ../docker-compose.yml.
+x-logging: &logging
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  redis-server:
+    <<: *logging
+    # Keep payment locks on disk, so a restart cannot let a duplicate through.
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+
+  mock_billing_service:
+    <<: *logging
+
+  api_gateway:
+    <<: *logging
+    # Only Caddy can reach the gateway, so its X-Forwarded-For is trusted.
+    ports: !reset []
+    environment:
+      API_KEYS: ${API_KEYS:?API_KEYS is not set}
+      FORWARDED_ALLOW_IPS: "*"
+
+  caddy:
+    <<: *logging
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?SITE_ADDRESS is not set}
+    volumes:
+      - ./deploy:/etc/caddy:ro
+      - caddy-data:/data
+    depends_on:
+      - api_gateway
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  caddy-data:

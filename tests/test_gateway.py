@@ -8,6 +8,7 @@ import redis
 from fastapi.testclient import TestClient
 
 REDIS_URL = os.environ.setdefault("REDIS_URL", "redis://localhost:6379")
+os.environ["API_KEYS"] = "shop:shop-key,other:other-key"
 sys.path.insert(0, str(Path(__file__).parents[1] / "gateway"))
 
 import main
@@ -20,6 +21,7 @@ def gateway():
     """Run the gateway against a real Redis and a fake billing service."""
     store.flushdb()
     with TestClient(main.app, client=("10.0.0.1", 1234)) as client:
+        client.headers["X-API-Key"] = "shop-key"
 
         def set_upstream(handler):
             main.async_client = httpx.AsyncClient(
@@ -31,11 +33,11 @@ def gateway():
         yield client
 
 
-def pay(client, key="order-1"):
+def pay(client, key="order-1", api_key="shop-key"):
     return client.post(
         "/billing/invoice/create",
         json={"amount": 10},
-        headers={"X-Idempotency-Key": key},
+        headers={"X-Idempotency-Key": key, "X-API-Key": api_key},
     )
 
 
@@ -97,3 +99,35 @@ def test_retry_is_blocked_when_payment_may_have_gone_through(gateway):
 
 def test_health_check(gateway):
     assert gateway.get("/healthz").json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize("api_key", ["", "wrong-key"])
+def test_request_without_valid_key_is_rejected(gateway, api_key):
+    assert pay(gateway, api_key=api_key).status_code == 401
+
+
+def test_clients_cannot_block_each_others_payments(gateway):
+    assert pay(gateway, api_key="shop-key").status_code == 201
+    assert pay(gateway, api_key="other-key").status_code == 201
+
+
+def test_service_never_sees_the_api_key(gateway):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(201)
+
+    gateway.set_upstream(handler)
+    pay(gateway)
+    assert "x-api-key" not in seen[0].headers
+
+
+def test_guessing_keys_is_rate_limited(gateway):
+    codes = [pay(gateway, api_key="guess").status_code for _ in range(6)]
+    assert codes == [401] * 5 + [429]
+
+
+def test_gateway_refuses_to_start_without_keys():
+    with pytest.raises(RuntimeError):
+        main.parse_api_keys("")

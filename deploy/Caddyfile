@@ -1,0 +1,15 @@
+# Caddy gets and renews the HTTPS certificate, and redirects HTTP to HTTPS.
+{$SITE_ADDRESS} {
+	request_body {
+		max_size 1MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		Content-Security-Policy "default-src 'none'"
+		-Server
+	}
+	reverse_proxy {$UPSTREAM:api_gateway:8000}
+}
